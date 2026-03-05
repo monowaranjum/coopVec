@@ -12,7 +12,7 @@
 //   WC      :   8×16  →  temp3 :  8×1  (per fragment)
 //   u_output:   8×2048  (BATCH_SIZE columns of results)
 const int IN_DIM     = 16;
-const int DIM_A      = 64;    // WA rows, WB cols
+const int DIM_A      = 4096;  // WA rows, WB cols
 const int DIM_B      = 16;    // WB rows, WC cols
 const int OUT_DIM    =  8;    // WC rows
 const int BATCH_SIZE = 2048;  // number of input columns processed in parallel

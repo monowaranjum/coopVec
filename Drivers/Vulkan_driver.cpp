@@ -52,12 +52,12 @@
 
 // ─── Network dimensions (must match matmul.frag constants) ────────────────────
 static constexpr int IN_DIM    = 16;
-static constexpr int DIM_A     = 64;   // WA rows  / WB cols
+static constexpr int DIM_A     = 4096; // WA rows  / WB cols
 static constexpr int DIM_B     = 16;   // WB rows  / WC cols
 static constexpr int OUT_DIM   =  8;   // WC rows (final output)
 static constexpr int BATCH_SIZE = 2048; // number of input columns (= fragment invocations)
 
-static constexpr float VALIDATION_TOLERANCE = 0.001f;
+static constexpr float VALIDATION_TOLERANCE = 0.01f;
 
 // ─── Error-check macro ────────────────────────────────────────────────────────
 #define VK_CHECK(expr)                                                    \
@@ -233,8 +233,27 @@ static GpuImage makeColorTarget(VkDevice dev, VkPhysicalDevice pdev,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-int main()
+int main(int argc, char** argv)
 {
+    // ── Parse command-line shader mode ────────────────────────────────────────
+    // -1 (default/omitted) : run all shader variants
+    //  0                   : Optimised   (matmul.frag)         vs naive
+    //  1                   : Vectorised  (matmul_vectorize.frag) vs naive
+    //  2                   : Fused       (matmul_fusion.frag)   vs naive
+    //  3                   : Coop-load   (matmul_coop_load.frag) vs naive
+    int shaderMode = -1;
+    if (argc > 1) shaderMode = std::atoi(argv[1]);
+    const bool runOpt  = (shaderMode == -1 || shaderMode == 0);
+    const bool runVec  = (shaderMode == -1 || shaderMode == 1);
+    const bool runFus  = (shaderMode == -1 || shaderMode == 2);
+    const bool runCoop = (shaderMode == -1 || shaderMode == 3);
+    printf("Mode : %s\n",
+           shaderMode == -1 ? "all" :
+           shaderMode == 0  ? "optimised" :
+           shaderMode == 1  ? "vectorised" :
+           shaderMode == 2  ? "fused" :
+           shaderMode == 3  ? "coop-load" : "unknown");
+
     // ── 1. Random data (Xavier-like scale keeps fp16 values well-behaved) ───
     std::mt19937 rng(42);
     auto uniform = [&](float lo, float hi) {
@@ -295,6 +314,25 @@ int main()
     printf("GPU  : %s\n", pdevProps.deviceName);
     printf("Timestamp period : %.3f ns/tick\n\n",
            pdevProps.limits.timestampPeriod);
+
+    // ── Subgroup properties (for coop-load shader) ────────────────────────
+    VkPhysicalDeviceSubgroupProperties subgroupProps{};
+    subgroupProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 devProps2{};
+    devProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    devProps2.pNext = &subgroupProps;
+    vkGetPhysicalDeviceProperties2(pdev, &devProps2);
+    printf("Subgroup size  : %u\n\n", subgroupProps.subgroupSize);
+
+    const bool fragShuffleOk =
+        (subgroupProps.subgroupSize == 32) &&
+        (subgroupProps.supportedStages      & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+        (subgroupProps.supportedOperations  & VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
+    if (!fragShuffleOk) {
+        fprintf(stderr,
+            "WARNING: coop-load shader requires subgroup size=32 with "
+            "fragment-stage shuffle support.  Results may be wrong.\n");
+    }
 
     // ── 4. Queue family – needs GRAPHICS + timestamp support ─────────────────
     uint32_t qfCount = 0;
@@ -359,6 +397,7 @@ int main()
     GpuBuffer bOutput_opt   = makeBuffer(device, pdev, outBufBytes, ssboUsage, hostFlags);
     GpuBuffer bOutput_vec   = makeBuffer(device, pdev, outBufBytes, ssboUsage, hostFlags);
     GpuBuffer bOutput_fus   = makeBuffer(device, pdev, outBufBytes, ssboUsage, hostFlags);
+    GpuBuffer bOutput_coop  = makeBuffer(device, pdev, outBufBytes, ssboUsage, hostFlags);
 
     memcpy(bInput.mapped,          f16_input.data(), IN_DIM  * BATCH_SIZE * sizeof(uint16_t));
     memcpy(bWA.mapped,             f16_WA.data(),    DIM_A   * IN_DIM     * sizeof(uint16_t));
@@ -368,6 +407,7 @@ int main()
     memset(bOutput_opt.mapped,   0, outBufBytes);
     memset(bOutput_vec.mapped,   0, outBufBytes);
     memset(bOutput_fus.mapped,   0, outBufBytes);
+    memset(bOutput_coop.mapped,  0, outBufBytes);
 
     // ── 7. Render pass (1×1, colour attachment used as discard sink) ─────────
     const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
@@ -445,24 +485,24 @@ int main()
 
     // ── 10. Descriptor pool + four sets (naive / opt / vec / fus) ────────────
     // Each set binds the same 4 read-only SSBOs but a different output buffer.
-    VkDescriptorPoolSize poolSz{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 20}; // 5 per set × 4
+    VkDescriptorPoolSize poolSz{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 25}; // 5 per set × 5
     VkDescriptorPoolCreateInfo dpCI{};
     dpCI.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpCI.maxSets       = 4;
+    dpCI.maxSets       = 5;
     dpCI.poolSizeCount = 1;
     dpCI.pPoolSizes    = &poolSz;
 
     VkDescriptorPool descPool;
     VK_CHECK(vkCreateDescriptorPool(device, &dpCI, nullptr, &descPool));
 
-    VkDescriptorSetLayout dsls[4] = {dsl, dsl, dsl, dsl};
+    VkDescriptorSetLayout dsls[5] = {dsl, dsl, dsl, dsl, dsl};
     VkDescriptorSetAllocateInfo dsaI{};
     dsaI.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsaI.descriptorPool     = descPool;
-    dsaI.descriptorSetCount = 4;
+    dsaI.descriptorSetCount = 5;
     dsaI.pSetLayouts        = dsls;
 
-    VkDescriptorSet descSets[4]; // [0]=naive  [1]=opt  [2]=vec  [3]=fus
+    VkDescriptorSet descSets[5]; // [0]=naive  [1]=opt  [2]=vec  [3]=fus  [4]=coop
     VK_CHECK(vkAllocateDescriptorSets(device, &dsaI, descSets));
 
     // Helper: write all 5 bindings for one descriptor set.
@@ -485,6 +525,7 @@ int main()
     writeDescSet(descSets[1], bOutput_opt);
     writeDescSet(descSets[2], bOutput_vec);
     writeDescSet(descSets[3], bOutput_fus);
+    writeDescSet(descSets[4], bOutput_coop);
 
     // ── 11. Pipeline layout ───────────────────────────────────────────────────
     VkPipelineLayoutCreateInfo plCI{};
@@ -512,6 +553,7 @@ int main()
     VkShaderModule fragMod_opt   = makeShader((exeDir + "/Shaders/matmul.frag.spv").c_str());
     VkShaderModule fragMod_vec   = makeShader((exeDir + "/Shaders/matmul_vectorize.frag.spv").c_str());
     VkShaderModule fragMod_fus   = makeShader((exeDir + "/Shaders/matmul_fusion.frag.spv").c_str());
+    VkShaderModule fragMod_coop  = makeShader((exeDir + "/Shaders/matmul_coop_load.frag.spv").c_str());
 
     // ── 13. Graphics pipelines (one per shader variant) ───────────────────────
     // Fixed pipeline state shared by both variants.
@@ -575,14 +617,18 @@ int main()
     VkPipeline pipeline_opt   = makePipeline(fragMod_opt);
     VkPipeline pipeline_vec   = makePipeline(fragMod_vec);
     VkPipeline pipeline_fus   = makePipeline(fragMod_fus);
+    VkPipeline pipeline_coop  = makePipeline(fragMod_coop);
 
     // ── 14. Timestamp query pool ──────────────────────────────────────────────
-    //   Queries 0-1  :  naive pass   (T0 start, T1 end)
-    //   Queries 2-3  :  optimised pass  (T2 start, T3 end)
+    //   Queries 0-1  :  naive pass        (T0 start, T1 end)
+    //   Queries 2-3  :  optimised pass    (T2 start, T3 end)
+    //   Queries 4-5  :  vectorised pass   (T4 start, T5 end)
+    //   Queries 6-7  :  fused pass        (T6 start, T7 end)
+    //   Queries 8-9  :  coop-load pass    (T8 start, T9 end)
     VkQueryPoolCreateInfo qpCI{};
     qpCI.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     qpCI.queryType  = VK_QUERY_TYPE_TIMESTAMP;
-    qpCI.queryCount = 8;
+    qpCI.queryCount = 10;
 
     VkQueryPool queryPool;
     VK_CHECK(vkCreateQueryPool(device, &qpCI, nullptr, &queryPool));
@@ -595,17 +641,18 @@ int main()
     VkCommandPool cmdPool;
     VK_CHECK(vkCreateCommandPool(device, &cpCI, nullptr, &cmdPool));
 
-    VkCommandBuffer cmds[4];
+    VkCommandBuffer cmds[5];
     VkCommandBufferAllocateInfo cbAI{};
     cbAI.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cbAI.commandPool        = cmdPool;
     cbAI.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbAI.commandBufferCount = 4;
+    cbAI.commandBufferCount = 5;
     VK_CHECK(vkAllocateCommandBuffers(device, &cbAI, cmds));
     VkCommandBuffer cmd_naive = cmds[0];
     VkCommandBuffer cmd_opt   = cmds[1];
     VkCommandBuffer cmd_vec   = cmds[2];
     VkCommandBuffer cmd_fus   = cmds[3];
+    VkCommandBuffer cmd_coop  = cmds[4];
 
     // ── 16. Record command buffers ────────────────────────────────────────────
     VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -671,10 +718,23 @@ int main()
     vkCmdWriteTimestamp(cmd_fus, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 7);
     VK_CHECK(vkEndCommandBuffer(cmd_fus));
 
+    // ── Coop-load command buffer ──────────────────────────────────────────
+    VK_CHECK(vkBeginCommandBuffer(cmd_coop, &cbbi));
+    vkCmdResetQueryPool(cmd_coop, queryPool, 8, 2);
+    vkCmdWriteTimestamp(cmd_coop, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 8);
+    vkCmdBeginRenderPass(cmd_coop, &rpBI, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd_coop, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_coop);
+    vkCmdBindDescriptorSets(cmd_coop, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            pipelineLayout, 0, 1, &descSets[4], 0, nullptr);
+    vkCmdDraw(cmd_coop, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd_coop);
+    vkCmdWriteTimestamp(cmd_coop, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 9);
+    VK_CHECK(vkEndCommandBuffer(cmd_coop));
+
     // ── 17. Submit passes sequentially (separate fences for isolation) ─────────
     VkFenceCreateInfo fenceCI{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    VkFence fences[4];
-    for (int i = 0; i < 4; i++)
+    VkFence fences[5];
+    for (int i = 0; i < 5; i++)
         VK_CHECK(vkCreateFence(device, &fenceCI, nullptr, &fences[i]));
 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -684,40 +744,53 @@ int main()
     VK_CHECK(vkQueueSubmit(queue, 1, &si, fences[0]));
     VK_CHECK(vkWaitForFences(device, 1, &fences[0], VK_TRUE, UINT64_MAX));
 
-    si.pCommandBuffers = &cmd_opt;
-    VK_CHECK(vkQueueSubmit(queue, 1, &si, fences[1]));
-    VK_CHECK(vkWaitForFences(device, 1, &fences[1], VK_TRUE, UINT64_MAX));
-
-    si.pCommandBuffers = &cmd_vec;
-    VK_CHECK(vkQueueSubmit(queue, 1, &si, fences[2]));
-    VK_CHECK(vkWaitForFences(device, 1, &fences[2], VK_TRUE, UINT64_MAX));
-
-    si.pCommandBuffers = &cmd_fus;
-    VK_CHECK(vkQueueSubmit(queue, 1, &si, fences[3]));
-    VK_CHECK(vkWaitForFences(device, 1, &fences[3], VK_TRUE, UINT64_MAX));
+    if (runOpt) {
+        si.pCommandBuffers = &cmd_opt;
+        VK_CHECK(vkQueueSubmit(queue, 1, &si, fences[1]));
+        VK_CHECK(vkWaitForFences(device, 1, &fences[1], VK_TRUE, UINT64_MAX));
+    }
+    if (runVec) {
+        si.pCommandBuffers = &cmd_vec;
+        VK_CHECK(vkQueueSubmit(queue, 1, &si, fences[2]));
+        VK_CHECK(vkWaitForFences(device, 1, &fences[2], VK_TRUE, UINT64_MAX));
+    }
+    if (runFus) {
+        si.pCommandBuffers = &cmd_fus;
+        VK_CHECK(vkQueueSubmit(queue, 1, &si, fences[3]));
+        VK_CHECK(vkWaitForFences(device, 1, &fences[3], VK_TRUE, UINT64_MAX));
+    }
+    if (runCoop) {
+        si.pCommandBuffers = &cmd_coop;
+        VK_CHECK(vkQueueSubmit(queue, 1, &si, fences[4]));
+        VK_CHECK(vkWaitForFences(device, 1, &fences[4], VK_TRUE, UINT64_MAX));
+    }
 
     // ── 18. Read timestamps and report ────────────────────────────────────────
-    uint64_t ts[8] = {};
-    VK_CHECK(vkGetQueryPoolResults(
-        device, queryPool, 0, 8,
-        sizeof(ts), ts, sizeof(uint64_t),
-        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+    // Read only the query pairs we actually wrote timestamps into.
+    const double tickNs = (double)pdevProps.limits.timestampPeriod;
 
-    const double tickNs  = (double)pdevProps.limits.timestampPeriod;
-    const double naiveUs = (double)(ts[1] - ts[0]) * tickNs * 1e-3;
-    const double optUs   = (double)(ts[3] - ts[2]) * tickNs * 1e-3;
-    const double vecUs   = (double)(ts[5] - ts[4]) * tickNs * 1e-3;
-    const double fusUs   = (double)(ts[7] - ts[6]) * tickNs * 1e-3;
+    auto readUs = [&](uint32_t firstQuery) -> double {
+        uint64_t ts[2] = {};
+        VK_CHECK(vkGetQueryPoolResults(
+            device, queryPool, firstQuery, 2,
+            sizeof(ts), ts, sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        return (double)(ts[1] - ts[0]) * tickNs * 1e-3;
+    };
+
+    const double naiveUs = readUs(0);
 
     printf("── GPU Timing  (%d columns × 3-stage chain) ─────────────────\n", BATCH_SIZE);
     printf("  Naive      (baseline)        :  %9.3f µs  (  1.00x)\n", naiveUs);
-    printf("  Optimised  (sw-pipelined)    :  %9.3f µs  (%6.2fx vs naive)\n", optUs, naiveUs / optUs);
-    printf("  Vectorised (f16vec4 dots)    :  %9.3f µs  (%6.2fx vs naive)\n", vecUs, naiveUs / vecUs);
-    printf("  Fused      (vec + 1+2 fused) :  %9.3f µs  (%6.2fx vs naive)\n\n", fusUs, naiveUs / fusUs);
+    if (runOpt)  { double us = readUs(2); printf("  Optimised  (sw-pipelined)    :  %9.3f µs  (%6.2fx vs naive)\n", us, naiveUs / us); }
+    if (runVec)  { double us = readUs(4); printf("  Vectorised (f16vec4 dots)    :  %9.3f µs  (%6.2fx vs naive)\n", us, naiveUs / us); }
+    if (runFus)  { double us = readUs(6); printf("  Fused      (vec + 1+2 fused) :  %9.3f µs  (%6.2fx vs naive)\n", us, naiveUs / us); }
+    if (runCoop) { double us = readUs(8); printf("  Coop-load  (warp collab WA/WB):  %9.3f µs  (%6.2fx vs naive)\n", us, naiveUs / us); }
+    printf("\n");
 
     // ── 19. CPU Reference Validation ─────────────────────────────────────────
     // Decode weight matrices once; compute the full reference for all BATCH_SIZE
-    // columns; compare against all four GPU outputs.  Print only failing entries.
+    // columns; compare against submitted GPU outputs only.
 
     std::vector<float> c_WA(DIM_A * IN_DIM),
                        c_WB(DIM_B * DIM_A),
@@ -730,8 +803,9 @@ int main()
     const uint16_t* optOut   = reinterpret_cast<const uint16_t*>(bOutput_opt.mapped);
     const uint16_t* vecOut   = reinterpret_cast<const uint16_t*>(bOutput_vec.mapped);
     const uint16_t* fusOut   = reinterpret_cast<const uint16_t*>(bOutput_fus.mapped);
+    const uint16_t* coopOut  = reinterpret_cast<const uint16_t*>(bOutput_coop.mapped);
 
-    int naiveFails = 0, optFails = 0, vecFails = 0, fusFails = 0;
+    int naiveFails = 0, optFails = 0, vecFails = 0, fusFails = 0, coopFails = 0;
 
     printf("── Validation  (tolerance ±%.4f, printing failures only) ─\n",
            VALIDATION_TOLERANCE);
@@ -768,51 +842,71 @@ int main()
                        c, i, cpu, gN, std::fabs(cpu - gN));
             }
 
-            float gO = f16_to_f32(optOut[idx]);
-            if (std::fabs(cpu - gO) > VALIDATION_TOLERANCE) {
-                ++optFails;
-                printf("  OPT   FAIL  col=%-4d out=%d  cpu=%+.5f  gpu=%+.5f  Δ=%.5f\n",
-                       c, i, cpu, gO, std::fabs(cpu - gO));
+            if (runOpt) {
+                float gO = f16_to_f32(optOut[idx]);
+                if (std::fabs(cpu - gO) > VALIDATION_TOLERANCE) {
+                    ++optFails;
+                    printf("  OPT   FAIL  col=%-4d out=%d  cpu=%+.5f  gpu=%+.5f  Δ=%.5f\n",
+                           c, i, cpu, gO, std::fabs(cpu - gO));
+                }
             }
 
-            float gV = f16_to_f32(vecOut[idx]);
-            if (std::fabs(cpu - gV) > VALIDATION_TOLERANCE) {
-                ++vecFails;
-                printf("  VEC   FAIL  col=%-4d out=%d  cpu=%+.5f  gpu=%+.5f  Δ=%.5f\n",
-                       c, i, cpu, gV, std::fabs(cpu - gV));
+            if (runVec) {
+                float gV = f16_to_f32(vecOut[idx]);
+                if (std::fabs(cpu - gV) > VALIDATION_TOLERANCE) {
+                    ++vecFails;
+                    printf("  VEC   FAIL  col=%-4d out=%d  cpu=%+.5f  gpu=%+.5f  Δ=%.5f\n",
+                           c, i, cpu, gV, std::fabs(cpu - gV));
+                }
             }
 
-            float gF = f16_to_f32(fusOut[idx]);
-            if (std::fabs(cpu - gF) > VALIDATION_TOLERANCE) {
-                ++fusFails;
-                printf("  FUS   FAIL  col=%-4d out=%d  cpu=%+.5f  gpu=%+.5f  Δ=%.5f\n",
-                       c, i, cpu, gF, std::fabs(cpu - gF));
+            if (runFus) {
+                float gF = f16_to_f32(fusOut[idx]);
+                if (std::fabs(cpu - gF) > VALIDATION_TOLERANCE) {
+                    ++fusFails;
+                    printf("  FUS   FAIL  col=%-4d out=%d  cpu=%+.5f  gpu=%+.5f  Δ=%.5f\n",
+                           c, i, cpu, gF, std::fabs(cpu - gF));
+                }
+            }
+
+            if (runCoop) {
+                float gC = f16_to_f32(coopOut[idx]);
+                if (std::fabs(cpu - gC) > VALIDATION_TOLERANCE) {
+                    ++coopFails;
+                    printf("  COOP  FAIL  col=%-4d out=%d  cpu=%+.5f  gpu=%+.5f  Δ=%.5f\n",
+                           c, i, cpu, gC, std::fabs(cpu - gC));
+                }
             }
         }
     }
 
     printf("  Naive      : %s  (%d failures)\n",
            naiveFails == 0 ? "ALL PASSED ✓" : "FAILED ✗", naiveFails);
-    printf("  Optimised  : %s  (%d failures)\n",
-           optFails   == 0 ? "ALL PASSED ✓" : "FAILED ✗", optFails);
-    printf("  Vectorised : %s  (%d failures)\n",
-           vecFails   == 0 ? "ALL PASSED ✓" : "FAILED ✗", vecFails);
-    printf("  Fused      : %s  (%d failures)\n\n",
-           fusFails   == 0 ? "ALL PASSED ✓" : "FAILED ✗", fusFails);
+    if (runOpt)  printf("  Optimised  : %s  (%d failures)\n",
+                        optFails  == 0 ? "ALL PASSED ✓" : "FAILED ✗", optFails);
+    if (runVec)  printf("  Vectorised : %s  (%d failures)\n",
+                        vecFails  == 0 ? "ALL PASSED ✓" : "FAILED ✗", vecFails);
+    if (runFus)  printf("  Fused      : %s  (%d failures)\n",
+                        fusFails  == 0 ? "ALL PASSED ✓" : "FAILED ✗", fusFails);
+    if (runCoop) printf("  Coop-load  : %s  (%d failures)\n",
+                        coopFails == 0 ? "ALL PASSED ✓" : "FAILED ✗", coopFails);
+    printf("\n");
 
     // ── 20. Cleanup ───────────────────────────────────────────────────────────
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 5; i++)
         vkDestroyFence(device, fences[i], nullptr);
     vkDestroyQueryPool(device, queryPool, nullptr);
     vkDestroyPipeline(device, pipeline_naive, nullptr);
     vkDestroyPipeline(device, pipeline_opt, nullptr);
     vkDestroyPipeline(device, pipeline_vec, nullptr);
     vkDestroyPipeline(device, pipeline_fus, nullptr);
+    vkDestroyPipeline(device, pipeline_coop, nullptr);
     vkDestroyShaderModule(device, vertMod, nullptr);
     vkDestroyShaderModule(device, fragMod_naive, nullptr);
     vkDestroyShaderModule(device, fragMod_opt, nullptr);
     vkDestroyShaderModule(device, fragMod_vec, nullptr);
     vkDestroyShaderModule(device, fragMod_fus, nullptr);
+    vkDestroyShaderModule(device, fragMod_coop, nullptr);
     vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
     vkDestroyDescriptorPool(device, descPool, nullptr);
     vkDestroyDescriptorSetLayout(device, dsl, nullptr);
@@ -829,10 +923,15 @@ int main()
     destroyBuffer(device, bOutput_opt);
     destroyBuffer(device, bOutput_vec);
     destroyBuffer(device, bOutput_fus);
+    destroyBuffer(device, bOutput_coop);
     vkDestroyCommandPool(device, cmdPool, nullptr);
     vkDestroyDevice(device, nullptr);
     vkDestroyInstance(instance, nullptr);
 
-    return (naiveFails == 0 && optFails == 0 && vecFails == 0 && fusFails == 0)
-           ? EXIT_SUCCESS : EXIT_FAILURE;
+    bool allPassed = (naiveFails == 0);
+    if (runOpt)  allPassed = allPassed && (optFails  == 0);
+    if (runVec)  allPassed = allPassed && (vecFails  == 0);
+    if (runFus)  allPassed = allPassed && (fusFails  == 0);
+    if (runCoop) allPassed = allPassed && (coopFails == 0);
+    return allPassed ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -128,6 +128,7 @@ set(SHADER_SOURCES
     matmul_naive.frag
     matmul_vectorize.frag
     matmul_fusion.frag
+    matmul_coop_load.frag
 )
 
 set(SHADER_SPV_FILES "")
